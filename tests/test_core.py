@@ -39,12 +39,7 @@ def test_first_call_succeeds_without_repair():
 
 
 def test_repair_loop_fixes_zero_division():
-    repaired_src = (
-        "def divide(a, b):\n"
-        "    if b == 0:\n"
-        "        return 0\n"
-        "    return a / b\n"
-    )
+    repaired_src = "def divide(a, b):\n    if b == 0:\n        return 0\n    return a / b\n"
     proposer = ScriptedProposer([repaired_src])
     loop = RepairLoop(max_attempts=3, proposer=proposer)
 
@@ -84,10 +79,7 @@ def test_repair_loop_extracts_code_from_markdown():
 
 
 def test_exhausts_attempts_and_fails_gracefully():
-    bad_repair = (
-        "def broken(x):\n"
-        "    raise ValueError('still broken')\n"
-    )
+    bad_repair = "def broken(x):\n    raise ValueError('still broken')\n"
     proposer = ScriptedProposer([bad_repair, bad_repair])
     loop = RepairLoop(max_attempts=3, proposer=proposer)
 
@@ -118,10 +110,7 @@ def test_handles_invalid_proposed_code():
 
 
 def test_decorator_raises_after_exhausted_attempts():
-    bad_repair = (
-        "def always_fails(x):\n"
-        "    raise ValueError('nope')\n"
-    )
+    bad_repair = "def always_fails(x):\n    raise ValueError('nope')\n"
     proposer = ScriptedProposer([bad_repair])
 
     @repair(max_attempts=2, proposer=proposer, on_failure="raise")
@@ -137,10 +126,7 @@ def test_decorator_raises_after_exhausted_attempts():
 
 
 def test_decorator_returns_none_on_failure_when_configured():
-    bad_repair = (
-        "def always_fails(x):\n"
-        "    raise ValueError('nope')\n"
-    )
+    bad_repair = "def always_fails(x):\n    raise ValueError('nope')\n"
     proposer = ScriptedProposer([bad_repair])
 
     @repair(max_attempts=2, proposer=proposer, on_failure="return_none")
@@ -153,6 +139,66 @@ def test_decorator_returns_none_on_failure_when_configured():
 def test_rejects_invalid_max_attempts():
     with pytest.raises(ValueError):
         RepairLoop(max_attempts=0)
+
+
+def test_repair_result_serialization_handles_bad_repr():
+    """to_report() and to_json() must not raise even if final_value repr fails."""
+
+    class BadRepr:
+        def __repr__(self):
+            raise RuntimeError("repr broken")
+
+    from self_heal.types import Failure, RepairAttempt, RepairResult
+
+    result = RepairResult(
+        succeeded=True,
+        final_value=BadRepr(),
+        original_source="def f():\n    return 1\n",
+        attempts=[
+            RepairAttempt(
+                attempt_number=1,
+                failure=Failure(
+                    kind="exception",
+                    error_type="ValueError",
+                    message="bad",
+                ),
+                proposed_source="def f(): pass",
+                succeeded=True,
+            )
+        ],
+        total_attempts=1,
+    )
+
+    report = result.to_report()
+    assert report["succeeded"] is True
+    assert report["final_value"] == "<unreprable BadRepr>"
+    assert report["attempts"][0]["attempt_number"] == 1
+    assert report["attempts"][0]["failure"]["error_type"] == "ValueError"
+    assert report["attempts"][0]["diff"].startswith("--- original\n+++ proposed\n@@")
+
+    json_str = result.to_json()
+    assert json_str  # valid JSON string
+    import json
+
+    parsed = json.loads(json_str)
+    assert parsed["succeeded"] is True
+
+
+def test_repair_result_truncates_long_repr():
+    """Long repr strings should be truncated."""
+    from self_heal.types import RepairResult
+
+    long_value = "x" * 5000
+    result = RepairResult(
+        succeeded=True,
+        final_value=long_value,
+        attempts=[],
+        total_attempts=0,
+    )
+
+    report = result.to_report()
+    expected = repr(long_value)[:2000] + "...(truncated)"
+    assert report["final_value"] == expected
 
 
 def test_build_messages_sandbox_hint_absent_by_default() -> None:

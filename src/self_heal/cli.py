@@ -61,6 +61,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Write the proposed fix back to the source file.",
     )
     p_heal.add_argument(
+        "--report",
+        type=Path,
+        help="Write a JSON report of the repair result to the given path.",
+    )
+    p_heal.add_argument(
         "--safety",
         default="moderate",
         choices=["off", "moderate", "strict"],
@@ -72,9 +77,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bench.add_argument("--model", default=None)
     p_bench.add_argument("--attempts", type=int, default=3)
     p_bench.add_argument("--tasks", default=None)
-    p_bench.add_argument(
-        "--suite", default="default", choices=["default", "quixbugs"]
-    )
+    p_bench.add_argument("--suite", default="default", choices=["default", "quixbugs"])
 
     args = parser.parse_args(argv)
 
@@ -132,10 +135,12 @@ def _cmd_heal(args) -> int:
     )
     result = loop.run(target_fn, tests=test_callables or None)
 
+    if args.report:
+        _write_report(args.report, result)
+
     if not result.succeeded:
         print(
-            f"\n✗ self-heal could not repair {args.target} after "
-            f"{result.total_attempts} attempts",
+            f"\n✗ self-heal could not repair {args.target} after {result.total_attempts} attempts",
             file=sys.stderr,
         )
         if result.attempts:
@@ -275,6 +280,16 @@ def _make_proposer(kind: str, model: str | None):
     raise SystemExit(f"unknown proposer: {kind}")
 
 
+def _write_report(path: Path, result) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if str(path).endswith(".jsonl"):
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(result.to_json(separators=(",", ":")))
+            fh.write("\n")
+        return
+    path.write_text(result.to_json(indent=2), encoding="utf-8")
+
+
 def _format_diff(before: str, after: str) -> str:
     return "\n".join(
         difflib.unified_diff(
@@ -285,7 +300,6 @@ def _format_diff(before: str, after: str) -> str:
             lineterm="",
         )
     )
-
 
 
 if __name__ == "__main__":

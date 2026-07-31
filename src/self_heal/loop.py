@@ -282,9 +282,7 @@ class RepairLoop:
             return await proposer.apropose(system, user)
         return await asyncio.to_thread(proposer.propose, system, user)
 
-    def _make_retry_callback(
-        self, ctx: _RunContext
-    ) -> Callable[[int, float, BaseException], None]:
+    def _make_retry_callback(self, ctx: _RunContext) -> Callable[[int, float, BaseException], None]:
         """Return an on_retry callback that emits a retry RepairEvent."""
 
         def _cb(retry_num: int, delay: float, exc: BaseException) -> None:
@@ -301,9 +299,7 @@ class RepairLoop:
 
         return _cb
 
-    def _run_propose(
-        self, proposer: LLMProposer, system: str, user: str, ctx: _RunContext
-    ) -> str:
+    def _run_propose(self, proposer: LLMProposer, system: str, user: str, ctx: _RunContext) -> str:
         """Invoke proposer.propose(), retrying on transient errors if configured."""
         if self._retry_config is None:
             return proposer.propose(system, user)
@@ -402,9 +398,7 @@ class _RunContext:
             return None, False
         return self._post_call(value, attempt_num)
 
-    def _post_call(
-        self, value: Any, attempt_num: int
-    ) -> tuple[RepairResult, bool]:
+    def _post_call(self, value: Any, attempt_num: int) -> tuple[RepairResult, bool]:
         inputs_ctx = {"args": list(self.args), "kwargs": self.kwargs}
 
         vf = check_verifier(value, self.verify, inputs=inputs_ctx)
@@ -438,15 +432,14 @@ class _RunContext:
                 final_value=value,
                 attempts=self.attempts,
                 total_attempts=attempt_num,
+                original_source=self.original_source,
             ),
             True,
         )
 
     def _record_failure(self, failure, attempt_num: int) -> None:
         self.last_failure = failure
-        self.loop._log(
-            f"Attempt {attempt_num} failed: {failure.error_type}: {failure.message}"
-        )
+        self.loop._log(f"Attempt {attempt_num} failed: {failure.error_type}: {failure.message}")
         self.attempts.append(
             RepairAttempt(
                 attempt_number=attempt_num,
@@ -476,23 +469,16 @@ class _RunContext:
                         RepairEvent("safety_violation", error=str(safety_err)),
                     )
                     return
-            if (
-                self.loop.safety is not None
-                and self.loop.safety.sandbox == "subprocess"
-            ):
+            if self.loop.safety is not None and self.loop.safety.sandbox == "subprocess":
                 from self_heal.sandbox import (
                     SubprocessSandbox,
                     make_sandboxed_callable,
                 )
 
                 sb = SubprocessSandbox(timeout=self.loop.safety.sandbox_timeout)
-                repaired = make_sandboxed_callable(
-                    proposed, self.original.__name__, sb
-                )
+                repaired = make_sandboxed_callable(proposed, self.original.__name__, sb)
             else:
-                repaired = RepairLoop._recompile(
-                    proposed, self.original.__name__, self.original
-                )
+                repaired = RepairLoop._recompile(proposed, self.original.__name__, self.original)
         except Exception as repair_exc:
             self.loop._log(f"Repair step itself failed: {repair_exc}")
             self.attempts[-1].error_after_repair = str(repair_exc)
@@ -524,4 +510,5 @@ class _RunContext:
             final_value=None,
             attempts=self.attempts,
             total_attempts=len(self.attempts),
+            original_source=self.original_source,
         )
