@@ -126,7 +126,7 @@ export default function Home() {
           <Feature
             icon={<GitBranch className="h-5 w-5" />}
             title="pytest --heal-apply"
-            body="Your failing tests trigger repair. libcst writes the accepted fix back to the file with a git-dirty guard and backup."
+            body="Your failing tests trigger repair. The accepted fix is written back to the file with a git-dirty guard and backup."
           />
           <Feature
             icon={<Activity className="h-5 w-5" />}

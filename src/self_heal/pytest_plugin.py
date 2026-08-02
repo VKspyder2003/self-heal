@@ -21,13 +21,19 @@ Usage
    verification, and prints the proposed fix at the end of the session.
 
 The plugin prints suggested repairs and, with `--heal-apply`, writes
-them back to disk using libcst (falls back to text replacement) and
-creates a `.py.heal-backup` next to each modified file.
+them back to disk by rewriting the target definition's line span (falls
+back to text replacement) and creates a `.py.heal-backup` next to each
+modified file.
+
+Limitation: `target` is split on its last dot into `module.function`, so
+only module-level functions can be healed here. Methods are not
+addressable via the marker -- use
+`self-heal heal path/to/file.py::ClassName.method_name` instead, which
+does accept a dotted attribute path.
 """
 
 from __future__ import annotations
 
-import contextlib
 import importlib
 import inspect
 from dataclasses import dataclass, field
@@ -173,16 +179,21 @@ def _apply_or_report(
 
     _, _, fn_name = cand.target.rpartition(".")
     try:
-        backup = apply_function_patch(
+        patched = apply_function_patch(
             src_path, fn_name, original_source, repaired_source
         )
     except PatchError as exc:
         tr.write_line(f"  ✗ APPLY failed: {exc}", red=True)
         return
 
-    tr.write_line(
-        f"  ✓ APPLIED to {src_path} (backup: {backup.name})", green=True
+    where = (
+        f"backup: {patched.backup_path.name}"
+        if patched.backup_path is not None
+        else "no backup written"
     )
+    tr.write_line(f"  ✓ APPLIED to {src_path} ({where})", green=True)
+    for note in patched.notes:
+        tr.write_line(f"    note: {note}", yellow=True)
 
 
 def _heal_candidate(cand: _HealCandidate):
@@ -219,7 +230,10 @@ def _heal_candidate(cand: _HealCandidate):
         # Patch every module that has a reference to the target function.
         # Top-level `from mod import fn` binds the original in the importer's
         # namespace; patching only `module.fn` would leave stale references.
+        import warnings
+
         patched = []
+        skipped = []
         for mod in list(sys.modules.values()):
             if mod is None:
                 continue
@@ -228,13 +242,30 @@ def _heal_candidate(cand: _HealCandidate):
                     patched.append(mod)
                     setattr(mod, fn_name, candidate_fn)
             except (AttributeError, ImportError):
+                skipped.append(getattr(mod, "__name__", repr(mod)))
                 continue
+        if skipped:
+            # Such a module may still reference the original, in which case
+            # the test would silently verify against unpatched code.
+            warnings.warn(
+                f"self-heal could not inspect {len(skipped)} module(s) for "
+                f"references to {fn_name!r}: {', '.join(sorted(skipped)[:5])}",
+                stacklevel=2,
+            )
         try:
             test_body()
         finally:
             for mod in patched:
-                with contextlib.suppress(Exception):
+                try:
                     setattr(mod, fn_name, target_fn)
+                except Exception as exc:  # noqa: BLE001 - reported, not handled
+                    # Leaving a candidate installed silently would make every
+                    # later verification test the wrong function.
+                    warnings.warn(
+                        f"self-heal could not restore {fn_name!r} on "
+                        f"{mod!r}: {exc}",
+                        stacklevel=2,
+                    )
 
     verify_via_pytest_body.__name__ = f"pytest::{cand.nodeid}"
 
