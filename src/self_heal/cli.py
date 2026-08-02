@@ -3,8 +3,9 @@
 Two subcommands:
 
     self-heal heal FILE::FUNCTION [--test TEST] [--apply]
-        Repair a specific function. Optionally apply the fix back to the
-        file on disk.
+        Repair a specific function. FUNCTION may be a bare name or a
+        dotted `ClassName.method_name`. Optionally apply the fix back to
+        the file on disk.
 
     self-heal bench [--proposer claude|openai|gemini|litellm] [--model ...]
         Run the benchmark harness from `benchmarks/`.
@@ -19,12 +20,13 @@ Examples
 from __future__ import annotations
 
 import argparse
-import contextlib
 import difflib
 import importlib.util
 import inspect
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 
@@ -39,7 +41,8 @@ def main(argv: list[str] | None = None) -> int:
     p_heal = sub.add_parser("heal", help="Repair one function.")
     p_heal.add_argument(
         "target",
-        help="`path/to/file.py::function_name`",
+        help="`path/to/file.py::function_name`, or "
+        "`path/to/file.py::ClassName.method_name` for a method",
     )
     p_heal.add_argument(
         "--test",
@@ -102,10 +105,11 @@ def _cmd_heal(args) -> int:
         return 2
 
     module = _load_module_from_path(src_path)
-    target_fn = getattr(module, fn_name, None)
-    if target_fn is None:
+    resolved = _resolve_target(module, fn_name)
+    if resolved is None:
         print(f"function '{fn_name}' not found in {src_path}", file=sys.stderr)
         return 2
+    owner, attr_name, target_fn = resolved
 
     test_callables = []
     for ref in args.test:
@@ -118,7 +122,7 @@ def _cmd_heal(args) -> int:
         if t_fn is None:
             print(f"test '{t_name}' not found in {t_file}", file=sys.stderr)
             return 2
-        test_callables.append(_wrap_pytest_test(module, fn_name, t_fn))
+        test_callables.append(_wrap_pytest_test(owner, attr_name, t_fn))
 
     proposer = _make_proposer(args.proposer, args.model)
     from self_heal import RepairLoop
@@ -166,11 +170,18 @@ def _cmd_heal(args) -> int:
             )
             return 1
         try:
-            backup = apply_function_patch(src_path, fn_name, original_source, winning)
+            patched = apply_function_patch(src_path, fn_name, original_source, winning)
         except PatchError as exc:
             print(f"error: patch failed: {exc}", file=sys.stderr)
             return 1
-        print(f"\nApplied patch to {src_path} (backup: {backup.name}).")
+        where = (
+            f" (backup: {patched.backup_path.name})"
+            if patched.backup_path is not None
+            else " (no backup written)"
+        )
+        print(f"\nApplied patch to {src_path}{where}.")
+        for note in patched.notes:
+            print(f"  note: {note}")
 
     return 0
 
@@ -212,7 +223,7 @@ def _cmd_bench(args) -> int:
 # ---------------------------------------------------------------------------
 
 
-def _load_module_from_path(path: Path):
+def _load_module_from_path(path: Path) -> ModuleType:
     spec = importlib.util.spec_from_file_location(path.stem, path)
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load {path}")
@@ -222,32 +233,97 @@ def _load_module_from_path(path: Path):
     return mod
 
 
-def _wrap_pytest_test(module, fn_name: str, test_fn):
+def _resolve_target(
+    module: ModuleType, dotted: str
+) -> tuple[ModuleType | type, str, Any] | None:
+    """Resolve `function` or `Class.method` against `module`.
+
+    Returns `(owner, attr_name, function)` where `owner` is the object the
+    function is bound to (the module itself, or the class for a method),
+    or None if any part of the path is missing.
+    """
+    *containers, attr_name = dotted.split(".")
+    owner = module
+    for part in containers:
+        owner = getattr(owner, part, None)
+        if owner is None:
+            return None
+    fn = getattr(owner, attr_name, None)
+    if fn is None:
+        return None
+    return owner, attr_name, fn
+
+
+def _wrap_pytest_test(
+    owner: ModuleType | type, attr_name: str, test_fn: Callable[[], Any]
+) -> Callable[[Callable[..., Any]], None]:
     """Wrap a pytest-style test so self-heal can use it as a verifier.
 
-    Replaces the target function wherever it is bound in the running
-    interpreter (not just in its defining module), runs the test, then
-    restores the original references.
+    Replaces the target function on its owner and, for module-level
+    functions, wherever else it is bound in the running interpreter (not
+    just in its defining module), runs the test, then restores the
+    original references. A method only needs its class patched, since
+    every reference to the class sees the same object.
+
+    The attribute is captured with `getattr_static` and restored as
+    stored, because plain `getattr` unwraps a `staticmethod` or
+    `classmethod`: setting the unwrapped function back would leave the
+    class permanently mis-bound for the rest of the process. The candidate
+    is re-wrapped in the same descriptor for the same reason.
     """
-    original = getattr(module, fn_name)
+    try:
+        original = inspect.getattr_static(owner, attr_name)
+    except AttributeError:
+        # Attribute is synthesised (module `__getattr__`, metaclass); there
+        # is no stored descriptor to preserve.
+        original = getattr(owner, attr_name)
+
+    def as_stored(fn: Callable[..., Any]) -> Any:
+        """Wrap `fn` in whatever descriptor the original was stored as."""
+        if isinstance(original, staticmethod):
+            return staticmethod(fn)
+        if isinstance(original, classmethod):
+            return classmethod(fn)
+        return fn
 
     def verify(candidate_fn):
-        patched: list[tuple[Any, Any]] = []
-        for mod in list(sys.modules.values()):
-            if mod is None:
-                continue
-            try:
-                if getattr(mod, fn_name, None) is original:
-                    patched.append((mod, original))
-                    setattr(mod, fn_name, candidate_fn)
-            except (AttributeError, ImportError):
-                continue
+        patched: list[tuple[Any, Any]] = [(owner, original)]
+        setattr(owner, attr_name, as_stored(candidate_fn))
+        skipped: list[str] = []
+        if isinstance(owner, ModuleType):
+            for mod in list(sys.modules.values()):
+                if mod is None or mod is owner:
+                    continue
+                try:
+                    if getattr(mod, attr_name, None) is original:
+                        patched.append((mod, original))
+                        setattr(mod, attr_name, candidate_fn)
+                except (AttributeError, ImportError):
+                    skipped.append(getattr(mod, "__name__", repr(mod)))
+                    continue
+        if skipped:
+            # A module that raises on attribute access may still hold a
+            # reference to the original; say so rather than let the test
+            # silently verify against unpatched code.
+            print(
+                f"warning: could not inspect {len(skipped)} module(s) for "
+                f"references to '{attr_name}': {', '.join(sorted(skipped)[:5])}",
+                file=sys.stderr,
+            )
         try:
             test_fn()
         finally:
-            for mod, orig in patched:
-                with contextlib.suppress(Exception):
-                    setattr(mod, fn_name, orig)
+            for container, orig in patched:
+                try:
+                    setattr(container, attr_name, orig)
+                except Exception as exc:  # noqa: BLE001 - reported, not handled
+                    # Leaving a candidate installed silently would make every
+                    # later verification test the wrong function.
+                    print(
+                        f"warning: could not restore '{attr_name}' on "
+                        f"{container!r}: {exc}",
+                        file=sys.stderr,
+                    )
 
     verify.__name__ = getattr(test_fn, "__name__", "pytest_test")
     return verify

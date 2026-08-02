@@ -205,7 +205,7 @@ pytest --heal              # print proposed fix, leave files untouched
 pytest --heal-apply        # write the fix back to disk (creates a .py.heal-backup)
 pytest --heal-apply-force  # also allow modification of git-dirty files
 ```
-`--heal-apply` uses libcst for AST-faithful replacement when installed, falling back to textual replacement. It refuses to modify files with uncommitted git changes unless `--heal-apply-force` is given.
+`--heal-apply` locates the target function with Python's `ast` module and overwrites only that definition's lines, falling back to textual replacement when the file cannot be parsed or the target is not found in it. Either way the result is re-parsed before anything is written. It refuses to modify files with uncommitted git changes unless `--heal-apply-force` is given, and never overwrites an existing `.heal-backup`.
 
 ### CLI: heal a function from the command line
 ```bash
