@@ -8,6 +8,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import cache
 from typing import TypeVar
 
 T = TypeVar("T")
@@ -50,6 +51,16 @@ class RetryConfig:
         backoff_factor: Multiplier applied to the delay after each retry.
         jitter: Fractional jitter applied to each delay (0.25 = ±25%).
             Set to 0 to disable.
+        extra_status_codes: Additional HTTP status codes (as strings) to
+            treat as transient, matched as whole words like the built-ins.
+        extra_class_names: Additional exception class names to treat as
+            transient.
+        extra_phrases: Additional substrings matched case-insensitively
+            against the exception message.
+
+    The three `extra_*` fields widen the built-in matchers rather than
+    replacing them, so a provider-specific code can be added without
+    silently switching off the defaults.
     """
 
     max_retries: int = 3
@@ -57,8 +68,20 @@ class RetryConfig:
     max_delay: float = 30.0
     backoff_factor: float = 2.0
     jitter: float = 0.25
+    extra_status_codes: tuple[str, ...] = ()
+    extra_class_names: tuple[str, ...] = ()
+    extra_phrases: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        for name in ("extra_status_codes", "extra_class_names", "extra_phrases"):
+            value = getattr(self, name)
+            if isinstance(value, str):
+                # A bare str is iterable, so this would otherwise silently
+                # match every single character.
+                raise TypeError(
+                    f"{name} must be a sequence of strings, not a bare str"
+                )
+            setattr(self, name, tuple(value))
         if self.max_retries < 0:
             raise ValueError("max_retries must be >= 0")
         if self.base_delay < 0:
@@ -79,16 +102,43 @@ def _compute_delay(config: RetryConfig, attempt: int) -> float:
     return min(max(raw, 0.0), config.max_delay)
 
 
-def _is_transient(exc: BaseException) -> bool:
-    """Return True if *exc* looks like a transient provider error worth retrying."""
-    if type(exc).__name__ in _TRANSIENT_CLASS_NAMES:
+@cache
+def _word_pattern(items: tuple[str, ...]) -> re.Pattern[str] | None:
+    """Compile *items* into a whole-word alternation, or None if empty.
+
+    Custom status codes get the same word-boundary treatment as the
+    built-ins, so adding "529" cannot start matching "5291".
+    """
+    if not items:
+        return None
+    return re.compile(r"\b(?:" + "|".join(re.escape(i) for i in items) + r")\b")
+
+
+def _is_transient(exc: BaseException, config: RetryConfig | None = None) -> bool:
+    """Return True if *exc* looks like a transient provider error worth retrying.
+
+    Any `extra_*` matchers on *config* widen the built-in sets; they never
+    replace them, so the defaults stay in force whatever the caller adds.
+    """
+    class_names = _TRANSIENT_CLASS_NAMES
+    if config is not None and config.extra_class_names:
+        class_names = class_names | set(config.extra_class_names)
+    if type(exc).__name__ in class_names:
         return True
     if isinstance(exc, (TimeoutError, ConnectionError)):
         return True
     msg = str(exc).lower()
     if _TRANSIENT_STATUS_RE.search(msg):
         return True
-    return any(pattern.search(msg) for pattern in _TRANSIENT_MESSAGE_PATTERNS)
+    if any(pattern.search(msg) for pattern in _TRANSIENT_MESSAGE_PATTERNS):
+        return True
+
+    if config is None:
+        return False
+    extra_status = _word_pattern(config.extra_status_codes)
+    if extra_status is not None and extra_status.search(msg):
+        return True
+    return any(phrase.lower() in msg for phrase in config.extra_phrases)
 
 
 def with_retry(
@@ -111,7 +161,7 @@ def with_retry(
         try:
             return fn()
         except Exception as exc:
-            if not _is_transient(exc) or attempt == config.max_retries:
+            if not _is_transient(exc, config) or attempt == config.max_retries:
                 raise
             delay = _compute_delay(config, attempt)
             if on_retry is not None:
@@ -136,7 +186,7 @@ async def awith_retry(
         try:
             return await afn()
         except Exception as exc:
-            if not _is_transient(exc) or attempt == config.max_retries:
+            if not _is_transient(exc, config) or attempt == config.max_retries:
                 raise
             delay = _compute_delay(config, attempt)
             if on_retry is not None:

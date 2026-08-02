@@ -496,3 +496,72 @@ def test_retry_config_rejects_negative_max_retries():
 def test_retry_config_rejects_negative_base_delay():
     with pytest.raises(ValueError, match="base_delay"):
         RetryConfig(base_delay=-1.0)
+
+
+# --- configurable transient matchers (see #62) ------------------------------
+
+
+def test_extra_status_codes_are_treated_as_transient():
+    """A provider-specific code the built-ins don't know about."""
+    config = RetryConfig(extra_status_codes=("529",))
+
+    assert _is_transient(RuntimeError("upstream returned 529"), config) is True
+    assert _is_transient(RuntimeError("upstream returned 529")) is False
+
+
+def test_extra_status_codes_match_on_word_boundaries():
+    """Custom codes get the same whole-word treatment as the built-ins, so
+    adding 529 must not start matching 5291 or 15291."""
+    config = RetryConfig(extra_status_codes=("529",))
+
+    assert _is_transient(RuntimeError("error code 5291"), config) is False
+    assert _is_transient(RuntimeError("request 15291 failed"), config) is False
+
+
+def test_extra_class_names_are_treated_as_transient():
+    class VendorOverloadedError(Exception):
+        pass
+
+    config = RetryConfig(extra_class_names=("VendorOverloadedError",))
+
+    assert _is_transient(VendorOverloadedError("busy"), config) is True
+    assert _is_transient(VendorOverloadedError("busy")) is False
+
+
+def test_extra_phrases_match_case_insensitively():
+    config = RetryConfig(extra_phrases=("capacity exceeded",))
+
+    assert _is_transient(RuntimeError("Capacity Exceeded, retry"), config) is True
+    assert _is_transient(RuntimeError("Capacity Exceeded, retry")) is False
+
+
+def test_extra_matchers_widen_rather_than_replace_the_builtins():
+    """The point of extending: a caller adding their own code must not
+    switch off 429/503 detection."""
+    config = RetryConfig(extra_status_codes=("529",))
+
+    assert _is_transient(RuntimeError("429 too many requests"), config) is True
+    assert _is_transient(RuntimeError("service unavailable"), config) is True
+
+
+def test_extra_matchers_do_not_make_unrelated_errors_transient():
+    config = RetryConfig(
+        extra_status_codes=("529",),
+        extra_class_names=("VendorOverloadedError",),
+        extra_phrases=("capacity exceeded",),
+    )
+
+    assert _is_transient(ValueError("bad input"), config) is False
+
+
+def test_a_bare_string_is_rejected_rather_than_iterated_per_character():
+    """`extra_phrases="timeout"` would otherwise match every message
+    containing "t", "i", "m"... which is silently catastrophic."""
+    with pytest.raises(TypeError, match="not a bare str"):
+        RetryConfig(extra_phrases="timeout")
+
+
+def test_sequences_are_normalised_to_tuples():
+    config = RetryConfig(extra_status_codes=["529", "530"])
+
+    assert config.extra_status_codes == ("529", "530")
