@@ -23,6 +23,8 @@ import argparse
 import difflib
 import importlib.util
 import inspect
+import os
+import re
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -82,12 +84,40 @@ def main(argv: list[str] | None = None) -> int:
     p_bench.add_argument("--tasks", default=None)
     p_bench.add_argument("--suite", default="default", choices=["default", "quixbugs"])
 
+    # revert subcommand
+    p_revert = sub.add_parser(
+        "revert",
+        help="Restore files from .heal-backup backups, or clean backups.",
+    )
+    p_revert.add_argument(
+        "path",
+        nargs="?",
+        help="Path to restore from '<path>.heal-backup'.",
+    )
+    p_revert.add_argument(
+        "--all",
+        action="store_true",
+        help="Restore every *.heal-backup under current working directory.",
+    )
+    p_revert.add_argument(
+        "--clean",
+        action="store_true",
+        help="Delete every *.heal-backup under current working directory without restoring.",
+    )
+    p_revert.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite even if target appears modified since backup creation.",
+    )
+
     args = parser.parse_args(argv)
 
     if args.cmd == "heal":
         return _cmd_heal(args)
     if args.cmd == "bench":
         return _cmd_bench(args)
+    if args.cmd == "revert":
+        return _cmd_revert(args)
     return 1
 
 
@@ -221,6 +251,62 @@ def _cmd_bench(args) -> int:
         )
         return 2
     return bench_main()
+
+# ---------------------------------------------------------------------------
+# revert
+# ---------------------------------------------------------------------------
+
+def _cmd_revert(args) -> int:
+    modes = [bool(args.path), bool(args.all), bool(args.clean)]
+    if sum(modes) != 1:
+        print(
+            "Error: choose exactly one mode: PATH, --all, or --clean.",
+            file=sys.stderr,
+        )
+        return 2
+
+    # Mode 1: single path restore
+    if args.path:
+        target = Path(args.path)
+        backup = _backup_path_for(target)
+
+        restored, msg = _restore_one_backup(target, backup, force=args.force)
+        stream = sys.stdout if restored else sys.stderr
+        print(msg, file=stream)
+        return 0 if restored else 1
+
+    # Mode 2 / 3: tree walk
+    backups = list(_iter_backups_under_cwd(include_numbered=args.clean))
+    if not backups:
+        if args.clean:
+            print("Deleted 0 backup(s).")
+        else:
+            print("Restored 0 backup(s), skipped 0.")
+        return 0
+
+    if args.clean:
+        deleted = 0
+        for backup in backups:
+            backup.unlink(missing_ok=False)
+            deleted += 1
+        print(f"Deleted {deleted} backup(s).")
+        return 0
+
+    # --all restore
+    restored_count = 0
+    skipped_count = 0
+    for backup in backups:
+        target = _target_from_backup(backup)
+        restored, msg = _restore_one_backup(target, backup, force=args.force)
+        if restored:
+            restored_count += 1
+            print(msg)
+        else:
+            skipped_count += 1
+            print(msg, file=sys.stderr)
+
+    print(f"Restored {restored_count} backup(s), skipped {skipped_count}.")
+    return 0 if restored_count > 0 or skipped_count == 0 else 1
 
 
 # ---------------------------------------------------------------------------
@@ -376,6 +462,68 @@ def _format_diff(before: str, after: str) -> str:
             lineterm="",
         )
     )
+
+BACKUP_SUFFIX = ".heal-backup"
+
+
+def _backup_path_for(target: Path) -> Path:
+    return Path(f"{target}{BACKUP_SUFFIX}")
+
+
+def _target_from_backup(backup: Path) -> Path:
+    # "foo.py.heal-backup" -> "foo.py"
+    return Path(str(backup)[: -len(BACKUP_SUFFIX)])
+
+
+def _is_modified_since_backup(target: Path, backup: Path) -> bool:
+    """
+    True if target appears modified after backup was created.
+    We use mtime as safety guard:
+      - backup is written at apply-time
+      - if target mtime is newer than backup mtime, user likely edited after apply
+    """
+    if not target.exists():
+        return False
+    return target.stat().st_mtime > backup.stat().st_mtime
+
+
+_NUMBERED_BACKUP_RE = re.compile(re.escape(BACKUP_SUFFIX) + r"\.\d+$")
+
+
+def _iter_backups_under_cwd(include_numbered: bool = False):
+    """Yield backup files under the cwd.
+
+    `apply_function_patch` never overwrites an existing backup, so healing
+    the same file twice leaves `.heal-backup` (the pristine original)
+    alongside `.heal-backup.1`, `.heal-backup.2`, and so on. Restoring
+    wants only the pristine copy, but cleaning has to sweep them all or it
+    reports success while leaving files behind.
+    """
+    cwd = Path.cwd()
+    for root, _, files in os.walk(cwd):
+        root_path = Path(root)
+        for name in files:
+            if name.endswith(BACKUP_SUFFIX) or (
+                include_numbered and _NUMBERED_BACKUP_RE.search(name)
+            ):
+                yield root_path / name
+
+def _restore_one_backup(target: Path, backup: Path, force: bool) -> tuple[bool, str]:
+    """
+    Returns (restored, message)
+    """
+    if not backup.exists():
+        return False, f"No backup exists for {target} ({backup})."
+
+    if _is_modified_since_backup(target, backup) and not force:
+        return (
+            False,
+            f"Refusing to restore {target}: file changed since heal apply. "
+            f"Use --force to overwrite.",
+        )
+
+    backup.replace(target)  # atomic move where possible
+    return True, f"Restored {target} from {backup}."
 
 
 if __name__ == "__main__":

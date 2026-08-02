@@ -85,3 +85,6 @@ uv.lock
 site-preview-fullpage.png
 site-preview-*.png
 .private/
+
+#backup
+*.heal-backup

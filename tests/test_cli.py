@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
+
+from self_heal import cli
 
 
 class ScriptedProposer:
@@ -224,3 +227,142 @@ def test_divide():
     second = json.loads(lines[1])
     assert first["succeeded"] is True
     assert second["succeeded"] is False
+
+
+def test_revert_path_happy_path(tmp_path, capsys):
+    target = tmp_path / "a.py"
+    backup = tmp_path / "a.py.heal-backup"
+
+    target.write_text("healed\n", encoding="utf-8")
+    backup.write_text("original\n", encoding="utf-8")
+
+    rc = cli.main(["revert", str(target)])
+    out = capsys.readouterr()
+
+    assert rc == 0
+    assert target.read_text(encoding="utf-8") == "original\n"
+    assert not backup.exists()
+    assert "Restored" in out.out
+
+
+def test_revert_path_refuses_when_modified_since_patch(tmp_path, capsys):
+    target = tmp_path / "b.py"
+    backup = tmp_path / "b.py.heal-backup"
+
+    # backup created first (apply-time artifact)
+    backup.write_text("original\n", encoding="utf-8")
+    time.sleep(1.1)  # ensure mtime delta on coarse filesystems
+    target.write_text("user edited after apply\n", encoding="utf-8")
+
+    rc = cli.main(["revert", str(target)])
+    out = capsys.readouterr()
+
+    assert rc == 1
+    assert backup.exists()
+    assert target.exists()
+    assert "Use --force" in out.err
+
+
+def test_revert_path_force_overrides_modified_check(tmp_path, capsys):
+    target = tmp_path / "c.py"
+    backup = tmp_path / "c.py.heal-backup"
+
+    backup.write_text("original\n", encoding="utf-8")
+    time.sleep(1.1)
+    target.write_text("edited\n", encoding="utf-8")
+
+    rc = cli.main(["revert", str(target), "--force"])
+    out = capsys.readouterr()
+
+    assert rc == 0
+    assert target.read_text(encoding="utf-8") == "original\n"
+    assert not backup.exists()
+    assert "Restored" in out.out
+
+
+def test_revert_missing_backup_errors(tmp_path, capsys):
+    target = tmp_path / "missing.py"
+    target.write_text("x\n", encoding="utf-8")
+
+    rc = cli.main(["revert", str(target)])
+    out = capsys.readouterr()
+
+    assert rc == 1
+    assert "No backup exists" in out.err
+
+
+def test_revert_clean_deletes_backups(tmp_path, monkeypatch, capsys):
+    (tmp_path / "x.py.heal-backup").write_text("x\n", encoding="utf-8")
+    (tmp_path / "nested").mkdir()
+    (tmp_path / "nested" / "y.py.heal-backup").write_text("y\n", encoding="utf-8")
+
+    monkeypatch.chdir(tmp_path)
+    rc = cli.main(["revert", "--clean"])
+    out = capsys.readouterr()
+
+    assert rc == 0
+    assert "Deleted 2 backup(s)." in out.out
+    assert not (tmp_path / "x.py.heal-backup").exists()
+    assert not (tmp_path / "nested" / "y.py.heal-backup").exists()
+
+
+def test_revert_all_restores_and_reports_counts(tmp_path, monkeypatch, capsys):
+    # restorable
+    t1 = tmp_path / "ok.py"
+    b1 = tmp_path / "ok.py.heal-backup"
+    t1.write_text("healed\n", encoding="utf-8")
+    b1.write_text("orig\n", encoding="utf-8")
+
+    # should be skipped (target newer than backup)
+    b2 = tmp_path / "skip.py.heal-backup"
+    b2.write_text("orig2\n", encoding="utf-8")
+    time.sleep(1.1)
+    t2 = tmp_path / "skip.py"
+    t2.write_text("edited\n", encoding="utf-8")
+
+    monkeypatch.chdir(tmp_path)
+    rc = cli.main(["revert", "--all"])
+    out = capsys.readouterr()
+
+    assert rc == 0  # command succeeded with partial restore
+    assert t1.read_text(encoding="utf-8") == "orig\n"
+    assert not b1.exists()
+
+    assert b2.exists()  # skipped
+    assert "skipped 1" in out.out.lower() or "skipped 1" in out.err.lower()
+
+
+def test_revert_clean_also_deletes_numbered_backups(tmp_path, monkeypatch, capsys):
+    """Healing the same file twice leaves `.heal-backup.1` next to the
+    pristine `.heal-backup`. Cleaning must sweep both or it reports
+    success while leaving files on disk."""
+    (tmp_path / "x.py.heal-backup").write_text("pristine\n", encoding="utf-8")
+    (tmp_path / "x.py.heal-backup.1").write_text("once-healed\n", encoding="utf-8")
+    (tmp_path / "x.py.heal-backup.2").write_text("twice-healed\n", encoding="utf-8")
+
+    monkeypatch.chdir(tmp_path)
+    rc = cli.main(["revert", "--clean"])
+    out = capsys.readouterr()
+
+    assert rc == 0
+    assert "Deleted 3 backup(s)." in out.out
+    assert not list(tmp_path.glob("*.heal-backup*"))
+
+
+def test_revert_all_restores_only_the_pristine_backup(tmp_path, monkeypatch, capsys):
+    """`.heal-backup` holds the original source; the numbered siblings are
+    intermediate states. Restoring must pick the pristine one and leave the
+    others alone rather than restoring whichever it walked into first."""
+    target = tmp_path / "x.py"
+    target.write_text("twice-healed\n", encoding="utf-8")
+    (tmp_path / "x.py.heal-backup").write_text("pristine\n", encoding="utf-8")
+    (tmp_path / "x.py.heal-backup.1").write_text("once-healed\n", encoding="utf-8")
+
+    monkeypatch.chdir(tmp_path)
+    rc = cli.main(["revert", "--all", "--force"])
+    out = capsys.readouterr()
+
+    assert rc == 0
+    assert "Restored 1 backup(s)" in out.out
+    assert target.read_text(encoding="utf-8") == "pristine\n"
+    assert (tmp_path / "x.py.heal-backup.1").exists()
