@@ -366,3 +366,221 @@ def test_revert_all_restores_only_the_pristine_backup(tmp_path, monkeypatch, cap
     assert "Restored 1 backup(s)" in out.out
     assert target.read_text(encoding="utf-8") == "pristine\n"
     assert (tmp_path / "x.py.heal-backup.1").exists()
+
+
+def test_cli_cache_stats_and_default(tmp_path, capsys):
+    from self_heal.cli import main
+    cache_path = tmp_path / "cache_cli_stats.db"
+
+    # Run stats explicitly (should display 0 entries and None limits)
+    rc = main(["cache", "--path", str(cache_path), "--stats"])
+    assert rc == 0
+    out = capsys.readouterr()
+    assert "Total Entries:      0" in out.out
+    assert "Total Hits:         0" in out.out
+    assert "Max Age (Days):     None" in out.out
+    assert "Max Entries Limit:  None" in out.out
+
+    # Add a mock entry
+    from self_heal import RepairCache
+    from self_heal.types import Failure
+    cache = RepairCache(cache_path)
+    fail = Failure(kind="exception", error_type="ValueError", message="boom")
+    cache.record("def f(): pass", fail, "def f(): return 1", succeeded=True)
+    cache.close()
+
+    # Run stats explicitly again
+    rc = main(["cache", "--path", str(cache_path), "--stats"])
+    assert rc == 0
+    out = capsys.readouterr()
+    assert "Total Entries:      1" in out.out
+    assert "Successful Entries: 1" in out.out
+
+
+def test_cli_cache_requires_action(tmp_path):
+    import pytest
+
+    from self_heal.cli import main
+    cache_path = tmp_path / "cache_cli_req.db"
+
+    # Running with no action should raise SystemExit with code 2
+    with pytest.raises(SystemExit) as excinfo:
+        main(["cache", "--path", str(cache_path)])
+    assert excinfo.value.code == 2
+
+    # Running with --older-than but without --prune should raise SystemExit with code 2
+    with pytest.raises(SystemExit) as excinfo:
+        main(["cache", "--path", str(cache_path), "--older-than", "5"])
+    assert excinfo.value.code == 2
+
+
+def test_cli_cache_validation_errors(tmp_path, capsys):
+    from self_heal.cli import main
+    cache_path = tmp_path / "cache_cli_val.db"
+
+    # Test invalid --max-age-days
+    rc = main(["cache", "--path", str(cache_path), "--stats", "--max-age-days", "0"])
+    assert rc == 2
+    out = capsys.readouterr()
+    assert "Error: max_age_days must be > 0" in out.out or "Error: max_age_days must be > 0" in out.err
+
+    # Test invalid --max-entries
+    rc = main(["cache", "--path", str(cache_path), "--stats", "--max-entries", "-1"])
+    assert rc == 2
+    out = capsys.readouterr()
+    assert "Error: max_entries must be > 0" in out.out or "Error: max_entries must be > 0" in out.err
+
+
+def test_cli_cache_max_age_days_pruning(tmp_path, capsys):
+    from self_heal.cli import main
+    cache_path = tmp_path / "cache_cli_age_prune.db"
+
+    # Initialize cache and insert entries
+    from datetime import datetime, timedelta, timezone
+
+    from self_heal import RepairCache
+    from self_heal.types import Failure
+
+    cache = RepairCache(cache_path)
+    fail = Failure(kind="exception", error_type="ValueError", message="boom")
+    cache.record("def f1(): pass", fail, "def f1(): return 1", succeeded=True)
+    cache.record("def f2(): pass", fail, "def f2(): return 2", succeeded=True)
+
+    # Backdate f1 to 10 days ago
+    past_date = datetime.now(timezone.utc) - timedelta(days=10)
+    sh1 = cache._source_hash("def f1(): pass")
+    cache._conn.execute(
+        "UPDATE repairs SET created_at = ? WHERE source_hash = ?",
+        (past_date.isoformat(), sh1)
+    )
+    cache._conn.commit()
+    cache.close()
+
+    # Prune with --max-age-days=5 passed through CLI
+    rc = main(["cache", "--path", str(cache_path), "--prune", "--max-age-days", "5"])
+    assert rc == 0
+    out = capsys.readouterr()
+    assert "Pruned 1 entries from the cache." in out.out
+
+    # Verify f1 is pruned, f2 remains
+    cache = RepairCache(cache_path)
+    assert cache.lookup("def f1(): pass", fail) is None
+    assert cache.lookup("def f2(): pass", fail) == "def f2(): return 2"
+    cache.close()
+
+
+def test_cli_cache_max_entries_pruning(tmp_path, capsys):
+    from self_heal.cli import main
+    cache_path = tmp_path / "cache_cli_entries_prune.db"
+
+    # Initialize cache and insert entries
+    from datetime import datetime, timedelta, timezone
+
+    from self_heal import RepairCache
+    from self_heal.types import Failure
+
+    cache = RepairCache(cache_path)
+    fail = Failure(kind="exception", error_type="ValueError", message="boom")
+
+    # Set up timestamps
+    base_time = datetime.now(timezone.utc) - timedelta(hours=10)
+    for i in range(1, 4):
+        src = f"def f{i}(): pass"
+        cache.record(src, fail, f"def f{i}(): return {i}", succeeded=True)
+        sh = cache._source_hash(src)
+        cache._conn.execute(
+            "UPDATE repairs SET created_at = ? WHERE source_hash = ?",
+            ((base_time + timedelta(minutes=i)).isoformat(), sh)
+        )
+    cache._conn.commit()
+    cache.close()
+
+    # Prune with --max-entries=2 passed through CLI
+    rc = main(["cache", "--path", str(cache_path), "--prune", "--max-entries", "2"])
+    assert rc == 0
+    out = capsys.readouterr()
+    assert "Pruned 1 entries from the cache." in out.out
+
+    # Verify oldest f1 is pruned, f2 and f3 remain
+    cache = RepairCache(cache_path)
+    assert cache.lookup("def f1(): pass", fail) is None
+    assert cache.lookup("def f2(): pass", fail) == "def f2(): return 2"
+    assert cache.lookup("def f3(): pass", fail) == "def f3(): return 3"
+    cache.close()
+
+
+def test_cli_cache_prune_options(tmp_path, capsys):
+    from self_heal.cli import main
+    cache_path = tmp_path / "cache_cli_prune.db"
+
+    # Test invalid --older-than
+    rc = main(["cache", "--path", str(cache_path), "--prune", "--older-than", "0"])
+    assert rc == 2
+    out = capsys.readouterr()
+    assert "Error: --older-than must be a positive integer." in out.out or "Error: --older-than must be a positive integer." in out.err
+
+    # Test invalid --older-than negative
+    rc = main(["cache", "--path", str(cache_path), "--prune", "--older-than", "-5"])
+    assert rc == 2
+    out = capsys.readouterr()
+    assert "Error: --older-than must be a positive integer." in out.out or "Error: --older-than must be a positive integer." in out.err
+
+    # Initialize cache and record entries
+    from datetime import datetime, timedelta, timezone
+
+    from self_heal import RepairCache
+    from self_heal.types import Failure
+
+    # Set up cache
+    cache = RepairCache(cache_path)
+    fail = Failure(kind="exception", error_type="ValueError", message="boom")
+    cache.record("def f1(): pass", fail, "def f1(): return 1", succeeded=True)
+    cache.record("def f2(): pass", fail, "def f2(): return 2", succeeded=True)
+
+    # Backdate f1 to 10 days ago
+    past_date = datetime.now(timezone.utc) - timedelta(days=10)
+    sh1 = cache._source_hash("def f1(): pass")
+    cache._conn.execute(
+        "UPDATE repairs SET created_at = ? WHERE source_hash = ?",
+        (past_date.isoformat(), sh1)
+    )
+    cache._conn.commit()
+    cache.close()
+
+    # Prune older than 5 days
+    rc = main(["cache", "--path", str(cache_path), "--prune", "--older-than", "5"])
+    assert rc == 0
+    out = capsys.readouterr()
+    assert "Pruned 1 entries from the cache." in out.out
+
+
+def test_cli_cache_combined_prune_and_stats(tmp_path, capsys):
+    from self_heal.cli import main
+    cache_path = tmp_path / "cache_cli_combined.db"
+
+    from datetime import datetime, timedelta, timezone
+
+    from self_heal import RepairCache
+    from self_heal.types import Failure
+
+    # Set up cache
+    cache = RepairCache(cache_path)
+    fail = Failure(kind="exception", error_type="ValueError", message="boom")
+    cache.record("def f1(): pass", fail, "def f1(): return 1", succeeded=True)
+
+    # Backdate f1
+    past_date = datetime.now(timezone.utc) - timedelta(days=10)
+    sh1 = cache._source_hash("def f1(): pass")
+    cache._conn.execute(
+        "UPDATE repairs SET created_at = ? WHERE source_hash = ?",
+        (past_date.isoformat(), sh1)
+    )
+    cache._conn.commit()
+    cache.close()
+
+    # Run with both --prune and --stats
+    rc = main(["cache", "--path", str(cache_path), "--prune", "--older-than", "5", "--stats"])
+    assert rc == 0
+    out = capsys.readouterr()
+    assert "Pruned 1 entries from the cache." in out.out
+    assert "Total Entries:      0" in out.out

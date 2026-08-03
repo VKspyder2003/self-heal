@@ -110,6 +110,46 @@ def main(argv: list[str] | None = None) -> int:
         help="Overwrite even if target appears modified since backup creation.",
     )
 
+    # cache subcommand
+    p_cache = sub.add_parser(
+        "cache",
+        help="Manage the repair cache database.",
+    )
+    p_cache.add_argument(
+        "--path",
+        default=".self_heal_cache.db",
+        help="Path to the SQLite cache database file (default: .self_heal_cache.db).",
+    )
+    p_cache.add_argument(
+        "--stats",
+        action="store_true",
+        help="Print cache database statistics.",
+    )
+    p_cache.add_argument(
+        "--prune",
+        action="store_true",
+        help="Prune expired or excess cache entries.",
+    )
+    p_cache.add_argument(
+        "--older-than",
+        metavar="DAYS",
+        type=int,
+        default=None,
+        help="Prune entries older than this number of days (takes priority for the prune operation).",
+    )
+    p_cache.add_argument(
+        "--max-age-days",
+        type=int,
+        default=None,
+        help="Configure the maximum age of cache entries in days for this operation.",
+    )
+    p_cache.add_argument(
+        "--max-entries",
+        type=int,
+        default=None,
+        help="Configure the maximum number of entries to retain in the cache for this operation.",
+    )
+
     args = parser.parse_args(argv)
 
     if args.cmd == "heal":
@@ -118,7 +158,59 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_bench(args)
     if args.cmd == "revert":
         return _cmd_revert(args)
+    if args.cmd == "cache":
+        if not args.stats and not args.prune:
+            parser.error("At least one of --stats or --prune must be specified.")
+        if args.older_than is not None and not args.prune:
+            parser.error("--older-than requires --prune.")
+        return _cmd_cache(args)
     return 1
+
+
+# ---------------------------------------------------------------------------
+# cache
+# ---------------------------------------------------------------------------
+
+
+def _cmd_cache(args) -> int:
+    path = Path(args.path)
+    from datetime import datetime, timedelta, timezone
+
+    from self_heal.cache import RepairCache
+
+    if args.older_than is not None and args.older_than <= 0:
+        print("Error: --older-than must be a positive integer.", file=sys.stderr)
+        return 2
+
+    try:
+        cache = RepairCache(
+            path,
+            max_age_days=args.max_age_days,
+            max_entries=args.max_entries,
+        )
+    except ValueError as err:
+        print(f"Error: {err}", file=sys.stderr)
+        return 2
+
+    try:
+        if args.prune:
+            older_than = None
+            if args.older_than is not None:
+                older_than = datetime.now(timezone.utc) - timedelta(days=args.older_than)
+            removed = cache.prune(older_than=older_than)
+            print(f"Pruned {removed} entries from the cache.")
+
+        if args.stats:
+            stats = cache.stats()
+            print(f"Cache Path:         {stats['path']}")
+            print(f"Total Entries:      {stats['entries']}")
+            print(f"Successful Entries: {stats['successful_entries']}")
+            print(f"Total Hits:         {stats['total_hits']}")
+            print(f"Max Age (Days):     {stats['max_age_days']}")
+            print(f"Max Entries Limit:  {stats['max_entries']}")
+        return 0
+    finally:
+        cache.close()
 
 
 # ---------------------------------------------------------------------------

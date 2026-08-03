@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -37,9 +37,20 @@ class RepairCache:
     each open their own connection (SQLite handles it).
     """
 
-    def __init__(self, path: str | Path = ".self_heal_cache.db"):
+    def __init__(
+        self,
+        path: str | Path = ".self_heal_cache.db",
+        max_age_days: int | None = None,
+        max_entries: int | None = None,
+    ):
+        if max_age_days is not None and max_age_days <= 0:
+            raise ValueError("max_age_days must be > 0")
+        if max_entries is not None and max_entries <= 0:
+            raise ValueError("max_entries must be > 0")
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.max_age_days = max_age_days
+        self.max_entries = max_entries
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(self.path, check_same_thread=False)
         self._conn.executescript(_SCHEMA)
@@ -101,6 +112,16 @@ class RepairCache:
                 ),
             )
             self._conn.commit()
+            if self.max_age_days is not None or self.max_entries is not None:
+                self._prune_locked()
+
+    def prune(self, *, older_than: datetime | None = None) -> int:
+        """Remove expired entries and/or enforce the max_entries cap.
+
+        Returns the number of rows removed.
+        """
+        with self._lock:
+            return self._prune_locked(older_than=older_than)
 
     def stats(self) -> dict[str, Any]:
         """Return simple cache statistics."""
@@ -113,11 +134,50 @@ class RepairCache:
             "successful_entries": successes or 0,
             "total_hits": hits or 0,
             "path": str(self.path),
+            "max_age_days": self.max_age_days,
+            "max_entries": self.max_entries,
         }
 
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    # -- internal pruning helpers ----------------------------------------
+
+    def _delete_expired_locked(self, older_than: datetime | None = None) -> int:
+        cutoff = older_than
+        if cutoff is None and self.max_age_days is not None:
+            cutoff = datetime.now(timezone.utc) - timedelta(days=self.max_age_days)
+
+        if cutoff is not None:
+            cursor = self._conn.execute(
+                "DELETE FROM repairs WHERE created_at < ?",
+                (cutoff.isoformat(),)
+            )
+            return cursor.rowcount
+        return 0
+
+    def _trim_oldest_locked(self) -> int:
+        if self.max_entries is not None:
+            cursor = self._conn.execute(
+                """
+                DELETE FROM repairs WHERE rowid NOT IN (
+                    SELECT rowid FROM repairs
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT ?
+                )
+                """,
+                (self.max_entries,)
+            )
+            return cursor.rowcount
+        return 0
+
+    def _prune_locked(self, older_than: datetime | None = None) -> int:
+        removed = self._delete_expired_locked(older_than=older_than)
+        removed += self._trim_oldest_locked()
+        if removed > 0:
+            self._conn.commit()
+        return removed
 
     # -- signatures ------------------------------------------------------
 
